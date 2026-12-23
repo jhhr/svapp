@@ -33,6 +33,7 @@
 
 #include <samplerate.h>
 
+#include <deque>
 #include <set>
 #include <map>
 #include <atomic>
@@ -404,11 +405,45 @@ protected:
         }
     };
 
+    // Which frames of the song the ring buffers were filled with, in
+    // order. That cannot be worked out from where the filling has got to
+    // and how much is left to read: playback jumps, in a loop or from
+    // one selection to the next, and what is in the buffers may be from
+    // before the loop or the selection was changed
+    class FilledFrames {
+    public:
+        void clear() { m_stretches.clear(); m_count = 0; }
+
+        // That many more, from this frame of the song on
+        void add(sv_frame_t frame, sv_frame_t count);
+
+        // Forget what comes more than that many before the end
+        void trim(sv_frame_t count);
+
+        // The first one, or "otherwise" if there are none
+        sv_frame_t getFirst(sv_frame_t otherwise) const;
+
+        // The one with count frames from it to the end, or "otherwise" if
+        // there are not so many
+        sv_frame_t getBeforeEnd(sv_frame_t count, sv_frame_t otherwise) const;
+
+    private:
+        struct Stretch { sv_frame_t frame; sv_frame_t count; };
+        std::deque<Stretch> m_stretches;
+        sv_frame_t m_count = 0;
+    };
+
     std::set<ModelId>                 m_models;
     RingBufferVector                 *m_readBuffers;
     RingBufferVector                 *m_writeBuffers;
     sv_frame_t                        m_readBufferFill;
     sv_frame_t                        m_writeBufferFill;
+    FilledFrames                      m_readFilled; // while != write buffers
+    FilledFrames                      m_writeFilled;
+    // When the write buffers were begun: the frame they were to begin
+    // with, and how much was left to read in the read buffers
+    sv_frame_t                        m_writeBufferStart;
+    int                               m_readSpaceAtStart;
     Scavenger<RingBufferVector>       m_bufferScavenger;
     int                               m_sourceChannelCount;
     sv_frame_t                        m_blockSize;

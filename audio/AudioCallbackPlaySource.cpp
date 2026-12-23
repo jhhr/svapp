@@ -63,6 +63,8 @@ AudioCallbackPlaySource::AudioCallbackPlaySource(ViewManagerBase *manager,
     m_writeBuffers(nullptr),
     m_readBufferFill(0),
     m_writeBufferFill(0),
+    m_writeBufferStart(0),
+    m_readSpaceAtStart(0),
     m_bufferScavenger(1),
     m_sourceChannelCount(0),
     m_blockSize(1024),
@@ -432,6 +434,47 @@ AudioCallbackPlaySource::clearModels()
 }    
 
 void
+AudioCallbackPlaySource::FilledFrames::add(sv_frame_t frame, sv_frame_t count)
+{
+    if (count <= 0) return;
+
+    if (!m_stretches.empty() &&
+        m_stretches.back().frame + m_stretches.back().count == frame) {
+        m_stretches.back().count += count;
+    } else {
+        m_stretches.push_back({ frame, count });
+    }
+    m_count += count;
+}
+
+void
+AudioCallbackPlaySource::FilledFrames::trim(sv_frame_t count)
+{
+    while (!m_stretches.empty() &&
+           m_count - m_stretches.front().count >= count) {
+        m_count -= m_stretches.front().count;
+        m_stretches.pop_front();
+    }
+}
+
+sv_frame_t
+AudioCallbackPlaySource::FilledFrames::getFirst(sv_frame_t otherwise) const
+{
+    return m_stretches.empty() ? otherwise : m_stretches.front().frame;
+}
+
+sv_frame_t
+AudioCallbackPlaySource::FilledFrames::getBeforeEnd(sv_frame_t count,
+                                                    sv_frame_t otherwise) const
+{
+    for (auto i = m_stretches.rbegin(); i != m_stretches.rend(); ++i) {
+        if (count <= i->count) return i->frame + i->count - count;
+        count -= i->count;
+    }
+    return otherwise;
+}
+
+void
 AudioCallbackPlaySource::clearRingBuffers(bool haveLock, int count)
 {
     if (!haveLock) m_mutex.lock();
@@ -452,7 +495,19 @@ AudioCallbackPlaySource::clearRingBuffers(bool haveLock, int count)
     SVDEBUG << "write buffer fill (before) = " << m_writeBufferFill << endl;
 #endif
     
-    m_writeBufferFill = getCurrentBufferedFrame();
+    // The new buffers begin with what the old ones are to give next. What
+    // those give until the new ones take over is counted from here on
+    // (see unifyRingBuffers())
+    if (m_readBuffers == m_writeBuffers) {
+        m_readFilled = m_writeFilled;
+    }
+    RingBuffer<float> *rb = getReadRingBuffer(0);
+    m_readSpaceAtStart = (rb ? rb->getReadSpace() : 0);
+    m_writeBufferStart = m_readFilled.getBeforeEnd
+        (m_readSpaceAtStart,
+         std::max(sv_frame_t(0), m_readBufferFill - m_readSpaceAtStart));
+    m_writeBufferFill = m_writeBufferStart;
+    m_writeFilled.clear();
 
 #ifdef DEBUG_AUDIO_PLAY_SOURCE
     SVDEBUG << "current buffered frame = " << m_writeBufferFill << endl;
@@ -543,6 +598,16 @@ AudioCallbackPlaySource::play(sv_frame_t startFrame)
             if (rb) rb->reset();
         }
     }
+
+    // Buffers that have yet to take over were begun for where playback
+    // was before, and what is in them would be heard first
+    if (m_writeBuffers && m_writeBuffers != m_readBuffers) {
+        for (RingBuffer<float> *wb : *m_writeBuffers) wb->reset();
+    }
+    m_readFilled.clear();
+    m_writeFilled.clear();
+    m_writeBufferStart = startFrame;
+    m_readSpaceAtStart = 0;
 
     m_mutex.unlock();
 
@@ -1382,6 +1447,8 @@ AudioCallbackPlaySource::fillBuffers()
 
     sv_frame_t got = mixModels(f, space, bufferPtrs); // also modifies f
 
+    m_writeFilled.trim(m_ringBufferSize);
+
     for (int c = 0; c < channels; ++c) {
 
         RingBuffer<float> *wb = getWriteRingBuffer(c);
@@ -1525,6 +1592,7 @@ AudioCallbackPlaySource::mixModels(sv_frame_t &frame, sv_frame_t count, float **
             // We need to maintain full buffers so that the other
             // thread can tell where it's got to in the playback -- so
             // return the full amount here
+            m_writeFilled.add(nextChunkStart, count - processed);
             frame = frame + count;
             if (frame < nextChunkStart) {
                 frame = nextChunkStart;
@@ -1572,6 +1640,7 @@ AudioCallbackPlaySource::mixModels(sv_frame_t &frame, sv_frame_t count, float **
             m_chunkBufferPtrs[c] += chunkSize;
         }
 
+        m_writeFilled.add(chunkStart, chunkSize);
         processed += chunkSize;
         chunkStart = nextChunkStart;
     }
@@ -1608,23 +1677,20 @@ AudioCallbackPlaySource::unifyRingBuffers()
         }
     }
 
-    sv_frame_t rf = m_readBufferFill;
+    // What the old buffers have given since the new ones were begun is
+    // what those have to skip -- unless they did not begin where the old
+    // ones were, as that is not in the selection any more
     RingBuffer<float> *rb = getReadRingBuffer(0);
     int oldReadSpace = (rb ? rb->getReadSpace() : 0);
-    if (rb) {
-        int rs = oldReadSpace;
-        //!!! incorrect when in non-contiguous selection, see comments elsewhere
-//        SVDEBUG << "rs = " << rs << endl;
-        if (rs < rf) rf -= rs;
-        else rf = 0;
+    sv_frame_t skip = 0;
+    if (m_writeFilled.getFirst(m_writeBufferStart) == m_writeBufferStart) {
+        skip = std::max(0, m_readSpaceAtStart - oldReadSpace);
     }
-    
+
 #ifdef DEBUG_AUDIO_PLAY_SOURCE_PLAYING
-    SVDEBUG << "AudioCallbackPlaySource::unifyRingBuffers: m_readBufferFill = " << m_readBufferFill << ", rf = " << rf << ", m_writeBufferFill = " << m_writeBufferFill << endl;
+    SVDEBUG << "AudioCallbackPlaySource::unifyRingBuffers: m_readBufferFill = " << m_readBufferFill << ", m_writeBufferFill = " << m_writeBufferFill << ", skip = " << skip << endl;
 #endif
 
-    sv_frame_t wf = m_writeBufferFill;
-    sv_frame_t skip = 0;
     for (int c = 0; c < getTargetChannelCount(); ++c) {
         RingBuffer<float> *wb = getWriteRingBuffer(c);
         if (wb) {
@@ -1632,12 +1698,6 @@ AudioCallbackPlaySource::unifyRingBuffers()
                 
                 int wrs = wb->getReadSpace();
 //                SVDEBUG << "wrs = " << wrs << endl;
-
-                if (wrs < wf) wf -= wrs;
-                else wf = 0;
-//                SVDEBUG << "wf = " << wf << endl;
-                
-                if (wf < rf) skip = rf - wf;
 
                 // Filled a little at a time (see fillBuffers()), the
                 // new buffers may have hardly more in them yet than
