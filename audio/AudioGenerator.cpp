@@ -29,6 +29,7 @@
 
 #include "ClipMixer.h"
 #include "ContinuousSynth.h"
+#include "TransposingReader.h"
 
 #include <iostream>
 #include <cmath>
@@ -51,6 +52,7 @@ AudioGenerator::AudioGenerator() :
     m_targetChannelCount(1),
     m_waveType(0),
     m_soloing(false),
+    m_transposition(0.0),
     m_channelBuffer(nullptr),
     m_channelBufSiz(0),
     m_channelBufCount(0)
@@ -272,6 +274,9 @@ AudioGenerator::removeModel(ModelId modelId)
 {
     QMutexLocker locker(&m_mutex);
 
+    m_untransposable.erase(modelId);
+    m_readers.erase(modelId);
+
     auto si = m_continuousSynthMap.find(modelId);
     if (si != m_continuousSynthMap.end()) {
         delete si->second;
@@ -291,6 +296,9 @@ void
 AudioGenerator::clearModels()
 {
     QMutexLocker locker(&m_mutex);
+
+    m_untransposable.clear();
+    m_readers.clear();
 
     while (!m_clipMixerMap.empty()) {
         ClipMixer *mixer = m_clipMixerMap.begin()->second;
@@ -361,6 +369,76 @@ AudioGenerator::clearSoloModelSet()
 
     m_soloModelSet.clear();
     m_soloing = false;
+}
+
+void
+AudioGenerator::setTransposition(double semitones)
+{
+    QMutexLocker locker(&m_mutex);
+
+    if (m_transposition == semitones) return;
+
+    m_transposition = semitones;
+    m_readers.clear();
+}
+
+bool
+AudioGenerator::setModelTransposable(ModelId modelId, bool transposable)
+{
+    QMutexLocker locker(&m_mutex);
+
+    m_readers.erase(modelId);
+
+    if (transposable) {
+        return m_untransposable.erase(modelId) > 0;
+    } else {
+        return m_untransposable.insert(modelId).second;
+    }
+}
+
+void
+AudioGenerator::clearTransposed()
+{
+    QMutexLocker locker(&m_mutex);
+
+    for (auto &r : m_readers) r.second->clear();
+}
+
+double
+AudioGenerator::getPitchRatio(ModelId modelId) const
+{
+    if (m_transposition == 0.0 ||
+        m_untransposable.find(modelId) != m_untransposable.end()) {
+        return 1.0;
+    }
+    return pow(2.0, m_transposition / 12.0);
+}
+
+std::vector<floatvec_t>
+AudioGenerator::readAudio(ModelId modelId, const DenseTimeValueModel &model,
+                          sv_frame_t startFrame, sv_frame_t frameCount)
+{
+    int channels = model.getChannelCount();
+    double ratio = getPitchRatio(modelId);
+
+    if (ratio == 1.0) {
+        return model.getMultiChannelData(0, channels - 1,
+                                         startFrame, frameCount);
+    }
+
+    auto &reader = m_readers[modelId];
+    if (!reader) {
+        reader.reset(new TransposingReader
+                     (model.getSampleRate(), channels, ratio,
+                      [modelId, channels](sv_frame_t start, sv_frame_t count) {
+                          auto m = ModelById::getAs<DenseTimeValueModel>
+                              (modelId);
+                          if (!m) return std::vector<floatvec_t>();
+                          return m->getMultiChannelData(0, channels - 1,
+                                                        start, count);
+                      }));
+    }
+    return reader->read(startFrame, frameCount);
 }
 
 sv_frame_t
@@ -458,9 +536,9 @@ AudioGenerator::mixDenseTimeValueModel(ModelId modelId,
 
     if (startFrame >= fadeIn/2) {
 
-        auto data = dtvm->getMultiChannelData(0, modelChannels - 1,
-                                              startFrame - fadeIn/2,
-                                              frames + fadeOut/2 + fadeIn/2);
+        auto data = readAudio(modelId, *dtvm,
+                              startFrame - fadeIn/2,
+                              frames + fadeOut/2 + fadeIn/2);
 
         for (int c = 0; c < modelChannels; ++c) {
             copy(data[c].begin(), data[c].end(), m_channelBuffer[c]);
@@ -478,9 +556,9 @@ AudioGenerator::mixDenseTimeValueModel(ModelId modelId,
                  << ", missing = " << missing << endl;
         }
 
-        auto data = dtvm->getMultiChannelData(0, modelChannels - 1,
-                                              startFrame,
-                                              frames + fadeOut/2);
+        auto data = readAudio(modelId, *dtvm,
+                              startFrame,
+                              frames + fadeOut/2);
         for (int c = 0; c < modelChannels; ++c) {
             copy(data[c].begin(), data[c].end(), m_channelBuffer[c] + missing);
         }
@@ -565,6 +643,8 @@ AudioGenerator::mixClipModel(ModelId modelId,
 
     NoteOffSet &noteOffs = m_noteOffs[modelId];
 
+    float pitchRatio = float(getPitchRatio(modelId));
+
     float **bufferIndexes = new float *[m_targetChannelCount];
 
     //!!! + for first block, prime with notes already active
@@ -644,7 +724,7 @@ AudioGenerator::mixClipModel(ModelId modelId,
             }
 
             on.frameOffset = noteFrame - reqStart;
-            on.frequency = ni->getFrequency();
+            on.frequency = ni->getFrequency() * pitchRatio;
             on.level = float(ni->velocity) / 127.0f;
             on.pan = pan;
 
@@ -705,6 +785,8 @@ AudioGenerator::mixContinuousSynthModel(ModelId modelId,
         return 0;
     }
 
+    float pitchRatio = float(getPitchRatio(modelId));
+
     int blocks = int(frames / m_processingBlockSize);
 
     //!!! todo: see comment in mixClipModel
@@ -753,6 +835,9 @@ AudioGenerator::mixContinuousSynthModel(ModelId modelId,
         }
 
 //        SVCERR << "f0 = " << f0 << endl;
+
+        // the negative one is for silence
+        if (f0 > 0.f) f0 *= pitchRatio;
 
         synth->mix(bufferIndexes,
                    gain,

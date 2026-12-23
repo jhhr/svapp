@@ -299,6 +299,29 @@ public:
     void setTimeStretch(double factor);
 
     /**
+     * Play everything this many semitones higher (lower, if negative)
+     * than it is, at the same speed, except the models that
+     * setModelTransposable() exempts. 0 for playback as it is.
+     *
+     * Unlike the time stretcher, which has the whole mix pass through
+     * it on its way to the device, this is done to each model as it is
+     * mixed, and moves nothing in time.
+     */
+    void setTransposition(double semitones);
+
+    /**
+     * Obtain the figure last given to setTransposition().
+     */
+    double getTransposition() const;
+
+    /**
+     * Say whether setTransposition() goes for this model. It does for
+     * any model unless this says not. The model need not have been
+     * added yet; removing it forgets what was said here.
+     */
+    void setModelTransposable(ModelId model, bool transposable);
+
+    /**
      * Set a single real-time plugin as a processing effect for
      * auditioning during playback.
      *

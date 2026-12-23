@@ -49,6 +49,11 @@ namespace sv {
 
 static const int DEFAULT_RING_BUFFER_SIZE = 131071;
 
+// How much to mix at a time when it has to be transposed on the way. That
+// takes a good part of the time it plays for, so filling the whole ring
+// buffer before any of it can be heard would hold up the start of playback
+static const sv_frame_t TRANSPOSED_FILL_SIZE = 8192;
+
 AudioCallbackPlaySource::AudioCallbackPlaySource(ViewManagerBase *manager,
                                                  QString clientName) :
     m_viewManager(manager),
@@ -365,6 +370,8 @@ AudioCallbackPlaySource::removeModel(ModelId modelId)
                    this, SLOT(modelChangedWithin(ModelId, sv_frame_t, sv_frame_t)));
     }
 
+    m_audioGenerator->removeModel(modelId);
+
     if (m_models.erase(modelId) == 0) {
         m_mutex.unlock();
         return;
@@ -385,8 +392,6 @@ AudioCallbackPlaySource::removeModel(ModelId modelId)
 #endif
     }
     m_lastModelEndFrame = lastEnd;
-
-    m_audioGenerator->removeModel(modelId);
 
     if (m_models.empty()) {
         m_sourceSampleRate = 0;
@@ -525,6 +530,8 @@ AudioCallbackPlaySource::play(sv_frame_t startFrame)
     if (m_timeStretchWrapper) {
         m_timeStretchWrapper->reset();
     }
+
+    m_audioGenerator->clearTransposed();
 
     m_readBufferFill = m_writeBufferFill = startFrame;
     if (m_readBuffers) {
@@ -1105,6 +1112,42 @@ AudioCallbackPlaySource::setTimeStretch(double factor)
     emit activity(tr("Change time-stretch factor to %1").arg(factor));
 }
 
+void
+AudioCallbackPlaySource::setTransposition(double semitones)
+{
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_audioGenerator->getTransposition() == semitones) return;
+        m_audioGenerator->setTransposition(semitones);
+    }
+
+    clearRingBuffers();
+
+    emit activity(tr("Change transposition to %1 semitones").arg(semitones));
+}
+
+double
+AudioCallbackPlaySource::getTransposition() const
+{
+    return m_audioGenerator->getTransposition();
+}
+
+void
+AudioCallbackPlaySource::setModelTransposable(ModelId modelId,
+                                              bool transposable)
+{
+    bool audible = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        audible = m_audioGenerator->setModelTransposable
+            (modelId, transposable) &&
+            m_audioGenerator->getTransposition() != 0.0 &&
+            m_models.find(modelId) != m_models.end();
+    }
+
+    if (audible) clearRingBuffers();
+}
+
 int
 AudioCallbackPlaySource::getSourceSamples(float *const *buffer,
                                           int requestedChannels,
@@ -1306,6 +1349,10 @@ AudioCallbackPlaySource::fillBuffers()
 
     sv_frame_t generatorBlockSize = m_audioGenerator->getBlockSize();
 
+    if (m_audioGenerator->getTransposition() != 0.0) {
+        space = std::min(space, TRANSPOSED_FILL_SIZE);
+    }
+    
     // space must be a multiple of generatorBlockSize
     sv_frame_t reqSpace = space;
     space = (reqSpace / generatorBlockSize) * generatorBlockSize;
@@ -1563,8 +1610,9 @@ AudioCallbackPlaySource::unifyRingBuffers()
 
     sv_frame_t rf = m_readBufferFill;
     RingBuffer<float> *rb = getReadRingBuffer(0);
+    int oldReadSpace = (rb ? rb->getReadSpace() : 0);
     if (rb) {
-        int rs = rb->getReadSpace();
+        int rs = oldReadSpace;
         //!!! incorrect when in non-contiguous selection, see comments elsewhere
 //        SVDEBUG << "rs = " << rs << endl;
         if (rs < rf) rf -= rs;
@@ -1590,6 +1638,20 @@ AudioCallbackPlaySource::unifyRingBuffers()
 //                SVDEBUG << "wf = " << wf << endl;
                 
                 if (wf < rf) skip = rf - wf;
+
+                // Filled a little at a time (see fillBuffers()), the
+                // new buffers may have hardly more in them yet than
+                // has been played from the old ones meanwhile, and
+                // playback would run dry. Stay with the old ones for
+                // as long as they last or the new ones have room
+                if (m_audioGenerator->getTransposition() != 0.0 &&
+                    wrs < skip + TRANSPOSED_FILL_SIZE &&
+                    oldReadSpace > TRANSPOSED_FILL_SIZE &&
+                    wb->getWriteSpace() >= m_audioGenerator->getBlockSize() &&
+                    m_writeBufferFill < m_lastModelEndFrame) {
+                    return;
+                }
+                
                 if (skip == 0) break;
             }
 
