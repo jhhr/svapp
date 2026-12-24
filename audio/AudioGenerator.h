@@ -21,6 +21,7 @@
 
 #include <set>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "base/BaseTypes.h"
@@ -35,6 +36,7 @@ class SparseOneDimensionalModel;
 class Playable;
 class ClipMixer;
 class ContinuousSynth;
+class TransposingReader;
 
 class AudioGenerator : public QObject
 {
@@ -101,6 +103,29 @@ public:
      */
     virtual void clearSoloModelSet();
 
+    /**
+     * Play every model this many semitones higher (lower, if
+     * negative) than it is, at the same speed, except those that
+     * setModelTransposable() has said otherwise of. Audio is shifted
+     * with a TransposingReader each; what is synthesised, for notes
+     * and pitch tracks, is synthesised at the other pitch.
+     */
+    void setTransposition(double semitones);
+    double getTransposition() const { return m_transposition; }
+
+    /**
+     * Say whether setTransposition() goes for this model, as it does
+     * for any model unless this says not. The model need not have
+     * been added yet. Returns true if that is a change.
+     */
+    bool setModelTransposable(ModelId model, bool transposable);
+
+    /**
+     * Forget what has been read of the models' audio in order to
+     * transpose it, as when playback starts anew.
+     */
+    void clearTransposed();
+
 protected slots:
     void playClipIdChanged(int playableId, QString);
 
@@ -111,6 +136,20 @@ protected:
 
     bool m_soloing;
     std::set<ModelId> m_soloModelSet;
+
+    double m_transposition;
+    std::set<ModelId> m_untransposable;
+    std::map<ModelId, std::unique_ptr<TransposingReader>> m_readers;
+
+    // The frequency to play this model's frequencies at, over their
+    // own.  With m_mutex held
+    double getPitchRatio(ModelId) const;
+
+    // A stretch of the model's audio, transposed if it is to be.  With
+    // m_mutex held
+    std::vector<floatvec_t> readAudio(ModelId, const DenseTimeValueModel &,
+                                      sv_frame_t startFrame,
+                                      sv_frame_t frameCount);
 
     struct NoteOff {
 
