@@ -40,11 +40,17 @@ TransposingReader::TransposingReader(sv_samplerate_t sampleRate, int channels,
 {
     // The finer engine whatever the preference for time-stretching says:
     // the faster one gives a steady tone up to 20 cents off the pitch
-    // asked for, and what is played here is there to be sung to
+    // asked for, and what is played here is there to be sung to.
+    //
+    // And not its default way of going up in pitch, the fast one, which
+    // costs less far up but is less exact in time. Before Rubber Band 3.2
+    // it also gives a start delay that is wrong: an octave up, what comes
+    // out is 28 ms early
     m_stretcher.reset(new RubberBandStretcher
                       (size_t(round(sampleRate)), size_t(channels),
                        RubberBandStretcher::OptionProcessRealTime |
-                       RubberBandStretcher::OptionEngineFiner,
+                       RubberBandStretcher::OptionEngineFiner |
+                       RubberBandStretcher::OptionPitchHighConsistency,
                        1.0, pitchRatio));
     m_stretcher->setMaxProcessSize(size_t(blockSize));
 }
