@@ -49,6 +49,11 @@ namespace sv {
 
 static const int DEFAULT_RING_BUFFER_SIZE = 131071;
 
+// How much to mix at a time when it has to be transposed on the way. That
+// takes a good part of the time it plays for, so filling the whole ring
+// buffer before any of it can be heard would hold up the start of playback
+static const sv_frame_t TRANSPOSED_FILL_SIZE = 8192;
+
 AudioCallbackPlaySource::AudioCallbackPlaySource(ViewManagerBase *manager,
                                                  QString clientName) :
     m_viewManager(manager),
@@ -58,6 +63,8 @@ AudioCallbackPlaySource::AudioCallbackPlaySource(ViewManagerBase *manager,
     m_writeBuffers(nullptr),
     m_readBufferFill(0),
     m_writeBufferFill(0),
+    m_writeBufferStart(0),
+    m_readSpaceAtStart(0),
     m_bufferScavenger(1),
     m_sourceChannelCount(0),
     m_blockSize(1024),
@@ -365,6 +372,8 @@ AudioCallbackPlaySource::removeModel(ModelId modelId)
                    this, SLOT(modelChangedWithin(ModelId, sv_frame_t, sv_frame_t)));
     }
 
+    m_audioGenerator->removeModel(modelId);
+
     if (m_models.erase(modelId) == 0) {
         m_mutex.unlock();
         return;
@@ -385,8 +394,6 @@ AudioCallbackPlaySource::removeModel(ModelId modelId)
 #endif
     }
     m_lastModelEndFrame = lastEnd;
-
-    m_audioGenerator->removeModel(modelId);
 
     if (m_models.empty()) {
         m_sourceSampleRate = 0;
@@ -427,6 +434,47 @@ AudioCallbackPlaySource::clearModels()
 }    
 
 void
+AudioCallbackPlaySource::FilledFrames::add(sv_frame_t frame, sv_frame_t count)
+{
+    if (count <= 0) return;
+
+    if (!m_stretches.empty() &&
+        m_stretches.back().frame + m_stretches.back().count == frame) {
+        m_stretches.back().count += count;
+    } else {
+        m_stretches.push_back({ frame, count });
+    }
+    m_count += count;
+}
+
+void
+AudioCallbackPlaySource::FilledFrames::trim(sv_frame_t count)
+{
+    while (!m_stretches.empty() &&
+           m_count - m_stretches.front().count >= count) {
+        m_count -= m_stretches.front().count;
+        m_stretches.pop_front();
+    }
+}
+
+sv_frame_t
+AudioCallbackPlaySource::FilledFrames::getFirst(sv_frame_t otherwise) const
+{
+    return m_stretches.empty() ? otherwise : m_stretches.front().frame;
+}
+
+sv_frame_t
+AudioCallbackPlaySource::FilledFrames::getBeforeEnd(sv_frame_t count,
+                                                    sv_frame_t otherwise) const
+{
+    for (auto i = m_stretches.rbegin(); i != m_stretches.rend(); ++i) {
+        if (count <= i->count) return i->frame + i->count - count;
+        count -= i->count;
+    }
+    return otherwise;
+}
+
+void
 AudioCallbackPlaySource::clearRingBuffers(bool haveLock, int count)
 {
     if (!haveLock) m_mutex.lock();
@@ -447,7 +495,19 @@ AudioCallbackPlaySource::clearRingBuffers(bool haveLock, int count)
     SVDEBUG << "write buffer fill (before) = " << m_writeBufferFill << endl;
 #endif
     
-    m_writeBufferFill = getCurrentBufferedFrame();
+    // The new buffers begin with what the old ones are to give next. What
+    // those give until the new ones take over is counted from here on
+    // (see unifyRingBuffers())
+    if (m_readBuffers == m_writeBuffers) {
+        m_readFilled = m_writeFilled;
+    }
+    RingBuffer<float> *rb = getReadRingBuffer(0);
+    m_readSpaceAtStart = (rb ? rb->getReadSpace() : 0);
+    m_writeBufferStart = m_readFilled.getBeforeEnd
+        (m_readSpaceAtStart,
+         std::max(sv_frame_t(0), m_readBufferFill - m_readSpaceAtStart));
+    m_writeBufferFill = m_writeBufferStart;
+    m_writeFilled.clear();
 
 #ifdef DEBUG_AUDIO_PLAY_SOURCE
     SVDEBUG << "current buffered frame = " << m_writeBufferFill << endl;
@@ -526,6 +586,8 @@ AudioCallbackPlaySource::play(sv_frame_t startFrame)
         m_timeStretchWrapper->reset();
     }
 
+    m_audioGenerator->clearTransposed();
+
     m_readBufferFill = m_writeBufferFill = startFrame;
     if (m_readBuffers) {
         for (int c = 0; c < getTargetChannelCount(); ++c) {
@@ -536,6 +598,16 @@ AudioCallbackPlaySource::play(sv_frame_t startFrame)
             if (rb) rb->reset();
         }
     }
+
+    // Buffers that have yet to take over were begun for where playback
+    // was before, and what is in them would be heard first
+    if (m_writeBuffers && m_writeBuffers != m_readBuffers) {
+        for (RingBuffer<float> *wb : *m_writeBuffers) wb->reset();
+    }
+    m_readFilled.clear();
+    m_writeFilled.clear();
+    m_writeBufferStart = startFrame;
+    m_readSpaceAtStart = 0;
 
     m_mutex.unlock();
 
@@ -1105,6 +1177,42 @@ AudioCallbackPlaySource::setTimeStretch(double factor)
     emit activity(tr("Change time-stretch factor to %1").arg(factor));
 }
 
+void
+AudioCallbackPlaySource::setTransposition(double semitones)
+{
+    {
+        QMutexLocker locker(&m_mutex);
+        if (m_audioGenerator->getTransposition() == semitones) return;
+        m_audioGenerator->setTransposition(semitones);
+    }
+
+    clearRingBuffers();
+
+    emit activity(tr("Change transposition to %1 semitones").arg(semitones));
+}
+
+double
+AudioCallbackPlaySource::getTransposition() const
+{
+    return m_audioGenerator->getTransposition();
+}
+
+void
+AudioCallbackPlaySource::setModelTransposable(ModelId modelId,
+                                              bool transposable)
+{
+    bool audible = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        audible = m_audioGenerator->setModelTransposable
+            (modelId, transposable) &&
+            m_audioGenerator->getTransposition() != 0.0 &&
+            m_models.find(modelId) != m_models.end();
+    }
+
+    if (audible) clearRingBuffers();
+}
+
 int
 AudioCallbackPlaySource::getSourceSamples(float *const *buffer,
                                           int requestedChannels,
@@ -1306,6 +1414,10 @@ AudioCallbackPlaySource::fillBuffers()
 
     sv_frame_t generatorBlockSize = m_audioGenerator->getBlockSize();
 
+    if (m_audioGenerator->getTransposition() != 0.0) {
+        space = std::min(space, TRANSPOSED_FILL_SIZE);
+    }
+    
     // space must be a multiple of generatorBlockSize
     sv_frame_t reqSpace = space;
     space = (reqSpace / generatorBlockSize) * generatorBlockSize;
@@ -1334,6 +1446,8 @@ AudioCallbackPlaySource::fillBuffers()
     }
 
     sv_frame_t got = mixModels(f, space, bufferPtrs); // also modifies f
+
+    m_writeFilled.trim(m_ringBufferSize);
 
     for (int c = 0; c < channels; ++c) {
 
@@ -1478,6 +1592,7 @@ AudioCallbackPlaySource::mixModels(sv_frame_t &frame, sv_frame_t count, float **
             // We need to maintain full buffers so that the other
             // thread can tell where it's got to in the playback -- so
             // return the full amount here
+            m_writeFilled.add(nextChunkStart, count - processed);
             frame = frame + count;
             if (frame < nextChunkStart) {
                 frame = nextChunkStart;
@@ -1525,6 +1640,7 @@ AudioCallbackPlaySource::mixModels(sv_frame_t &frame, sv_frame_t count, float **
             m_chunkBufferPtrs[c] += chunkSize;
         }
 
+        m_writeFilled.add(chunkStart, chunkSize);
         processed += chunkSize;
         chunkStart = nextChunkStart;
     }
@@ -1561,22 +1677,20 @@ AudioCallbackPlaySource::unifyRingBuffers()
         }
     }
 
-    sv_frame_t rf = m_readBufferFill;
+    // What the old buffers have given since the new ones were begun is
+    // what those have to skip -- unless they did not begin where the old
+    // ones were, as that is not in the selection any more
     RingBuffer<float> *rb = getReadRingBuffer(0);
-    if (rb) {
-        int rs = rb->getReadSpace();
-        //!!! incorrect when in non-contiguous selection, see comments elsewhere
-//        SVDEBUG << "rs = " << rs << endl;
-        if (rs < rf) rf -= rs;
-        else rf = 0;
+    int oldReadSpace = (rb ? rb->getReadSpace() : 0);
+    sv_frame_t skip = 0;
+    if (m_writeFilled.getFirst(m_writeBufferStart) == m_writeBufferStart) {
+        skip = std::max(0, m_readSpaceAtStart - oldReadSpace);
     }
-    
+
 #ifdef DEBUG_AUDIO_PLAY_SOURCE_PLAYING
-    SVDEBUG << "AudioCallbackPlaySource::unifyRingBuffers: m_readBufferFill = " << m_readBufferFill << ", rf = " << rf << ", m_writeBufferFill = " << m_writeBufferFill << endl;
+    SVDEBUG << "AudioCallbackPlaySource::unifyRingBuffers: m_readBufferFill = " << m_readBufferFill << ", m_writeBufferFill = " << m_writeBufferFill << ", skip = " << skip << endl;
 #endif
 
-    sv_frame_t wf = m_writeBufferFill;
-    sv_frame_t skip = 0;
     for (int c = 0; c < getTargetChannelCount(); ++c) {
         RingBuffer<float> *wb = getWriteRingBuffer(c);
         if (wb) {
@@ -1585,11 +1699,19 @@ AudioCallbackPlaySource::unifyRingBuffers()
                 int wrs = wb->getReadSpace();
 //                SVDEBUG << "wrs = " << wrs << endl;
 
-                if (wrs < wf) wf -= wrs;
-                else wf = 0;
-//                SVDEBUG << "wf = " << wf << endl;
+                // Filled a little at a time (see fillBuffers()), the
+                // new buffers may have hardly more in them yet than
+                // has been played from the old ones meanwhile, and
+                // playback would run dry. Stay with the old ones for
+                // as long as they last or the new ones have room
+                if (m_audioGenerator->getTransposition() != 0.0 &&
+                    wrs < skip + TRANSPOSED_FILL_SIZE &&
+                    oldReadSpace > TRANSPOSED_FILL_SIZE &&
+                    wb->getWriteSpace() >= m_audioGenerator->getBlockSize() &&
+                    m_writeBufferFill < m_lastModelEndFrame) {
+                    return;
+                }
                 
-                if (wf < rf) skip = rf - wf;
                 if (skip == 0) break;
             }
 
